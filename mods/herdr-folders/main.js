@@ -24,6 +24,7 @@ import {
   checking,
   window,
   layout,
+  settings,
 } from "herdr";
 
 const SHARED_STATE = "herdr-folders.state";
@@ -173,6 +174,12 @@ export default class FoldersSidebar extends View {
     this.pressed = null;
     this.over = null;
     this.overFolder = null;
+    this.dragging = false;
+    this.dragStart = null;
+    this.dragTarget = { x: 0, y: 0 };
+    this.dragPos = { x: 0, y: 0 };
+    this.dragVel = { x: 0, y: 0 };
+    this.dragTimer = null;
     this.hoveredAgent = null;
     this.scroll = ScrollHandle.new();
     this.activeAt = -1;
@@ -191,7 +198,69 @@ export default class FoldersSidebar extends View {
   }
 
   close() {
+    this.stopDragPhysics();
     this.nameInput?.release();
+  }
+
+  startDragPhysics(cx) {
+    if (this.dragTimer) return;
+    this.dragTimer = cx.timer.every(16, (c) => {
+      if (!this.dragging) {
+        this.stopDragPhysics();
+        return;
+      }
+      const tx = this.dragTarget.x;
+      const ty = this.dragTarget.y + 7; // gravity sag below cursor
+      const ax = (tx - this.dragPos.x) * 0.26 - this.dragVel.x * 0.30;
+      const ay = (ty - this.dragPos.y) * 0.26 - this.dragVel.y * 0.30;
+      this.dragVel.x += ax;
+      this.dragVel.y += ay;
+      this.dragPos.x += this.dragVel.x;
+      this.dragPos.y += this.dragVel.y;
+      const moving =
+        Math.abs(this.dragVel.x) > 0.05 ||
+        Math.abs(this.dragVel.y) > 0.05 ||
+        Math.abs(tx - this.dragPos.x) > 0.2 ||
+        Math.abs(ty - this.dragPos.y) > 0.2;
+      if (moving) c.notify();
+    });
+  }
+
+  stopDragPhysics() {
+    this.dragTimer?.cancel?.();
+    this.dragTimer = null;
+  }
+
+  finishDrag(cx) {
+    const from = this.pressed;
+    const over = this.over;
+    const overFolder = this.overFolder;
+    const wasDragging = this.dragging;
+    this.pressed = null;
+    this.over = null;
+    this.overFolder = null;
+    this.dragging = false;
+    this.dragStart = null;
+    this.stopDragPhysics();
+    if (!from) return;
+    if (overFolder) {
+      this.updateState((s) => {
+        s.spaceFolder[from] = overFolder;
+        return s;
+      });
+    } else if (over && over !== from) {
+      const targetFolder = this.getState().spaceFolder[over] ?? null;
+      this.updateState((s) => {
+        if (targetFolder) s.spaceFolder[from] = targetFolder;
+        else delete s.spaceFolder[from];
+        return s;
+      });
+      const index = spaces().findIndex((s) => s.id === over);
+      if (index !== -1) run("space.move", { id: from, index: index + 1 });
+    } else if (!wasDragging) {
+      run("space.select", { id: from });
+    }
+    cx.notify();
   }
 
   getState() {
@@ -714,9 +783,15 @@ export default class FoldersSidebar extends View {
             .when(fromIndex > i, (line) => line.top(0)),
         ),
       )
-      .on_mouse_down("left", () => {
+      .on_mouse_down("left", (e) => {
+        const z = settings()?.zoom || 1;
+        const lx = (e.position?.x ?? 0) / z;
+        const ly = (e.position?.y ?? 0) / z;
         this.pressed = w.id;
         this.over = w.id;
+        this.overFolder = null;
+        this.dragging = false;
+        this.dragStart = { x: lx, y: ly };
       })
       .on_mouse_move((_e, cx) => {
         const source = spaces().find((s) => s.id === this.pressed);
@@ -727,26 +802,7 @@ export default class FoldersSidebar extends View {
           cx.notify();
         }
       })
-      .on_mouse_up("left", (_e, cx) => {
-        const from = this.pressed;
-        const over = this.over;
-        this.pressed = null;
-        this.over = null;
-        this.overFolder = null;
-        if (from !== null && over === w.id && from !== w.id) {
-          const targetFolder = this.getState().spaceFolder[w.id] ?? null;
-          this.updateState((s) => {
-            if (targetFolder) s.spaceFolder[from] = targetFolder;
-            else delete s.spaceFolder[from];
-            return s;
-          });
-          const index = spaces().findIndex((s) => s.id === w.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) {
-          run("space.select", { id: w.id });
-        }
-        cx.notify();
-      })
+      .on_mouse_up("left", (_e, cx) => this.finishDrag(cx))
       .on_mouse_down("right", () => {
         openOverlay({
           mod: "herdr-folders",
@@ -832,17 +888,7 @@ export default class FoldersSidebar extends View {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
-        if (this.pressed !== null) {
-          const sid = this.pressed;
-          this.pressed = null;
-          this.over = null;
-          this.overFolder = null;
-          this.updateState((s) => {
-            s.spaceFolder[sid] = f.id;
-            return s;
-          });
-          cx.notify();
-        }
+        if (this.pressed !== null) this.finishDrag(cx);
       })
       .on_click((_e, cx) => {
         if (this.pressed !== null) return;
@@ -886,6 +932,50 @@ export default class FoldersSidebar extends View {
         .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
         .child(div().absolute().right(5).text_color(t[w.status] ?? t.unknown).child(glyph)),
     );
+  }
+
+  renderDragGhost(t, sp) {
+    const w = sp.find((s) => s.id === this.pressed);
+    if (!w) return null;
+    const colors = shared("space.colors") ?? {};
+    const color = colors[w.id] ?? "ansi6";
+    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const swayX = Math.max(-10, Math.min(10, -this.dragVel.x * 0.45));
+    const swayY = Math.max(-4, Math.min(6, -this.dragVel.y * 0.25));
+    const stretch = Math.min(5, Math.abs(this.dragVel.y) * 0.18);
+    return h_flex()
+      .id("drag-ghost")
+      .absolute()
+      .left(Math.round(this.dragPos.x - 28))
+      .top(Math.round(this.dragPos.y - 14))
+      .w(220)
+      .h(Math.round(30 + stretch))
+      .pl(Math.round(10 + swayX * 0.5))
+      .pr(10)
+      .pt(Math.round(swayY * 0.4))
+      .gap(8)
+      .items_center()
+      .rounded(8)
+      .bg(t.popover)
+      .border(1)
+      .border_color(t.accent)
+      .shadow_xl()
+      .opacity(0.95)
+      .child(
+        h_flex()
+          .ml(Math.round(swayX * 0.35))
+          .size(17)
+          .flex_none()
+          .rounded(5)
+          .bg(fill)
+          .items_center()
+          .justify_center()
+          .text_size(10)
+          .font_bold()
+          .text_color("#ffffff")
+          .child(spaceAvatar(w.name)),
+      )
+      .child(div().flex_1().truncate().text_size(13).font_medium().text_color(t.foreground).child(w.name));
   }
 
   render() {
@@ -1008,10 +1098,36 @@ export default class FoldersSidebar extends View {
     }
 
     return v_flex()
+      .relative()
       .size_full()
       .min_h(0)
       .bg(t.chrome)
       .text_size(13)
+      .on_window_mouse_move((e, cx) => {
+        if (!this.pressed) return;
+        if (e.pressed_button !== "left") {
+          this.finishDrag(cx);
+          return;
+        }
+        const z = settings()?.zoom || 1;
+        const lx = (e.local_position?.x ?? 0) / z;
+        const ly = (e.local_position?.y ?? 0) / z;
+        const wx = (e.position?.x ?? 0) / z;
+        const wy = (e.position?.y ?? 0) / z;
+        if (!this.dragging && this.dragStart) {
+          const dist = Math.hypot(wx - this.dragStart.x, wy - this.dragStart.y);
+          if (dist < 5) return;
+          this.dragging = true;
+          this.dragPos = { x: lx, y: ly };
+          this.dragVel = { x: 0, y: 0 };
+          this.startDragPhysics(cx);
+        }
+        this.dragTarget = { x: lx, y: ly };
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (this.pressed) this.finishDrag(cx);
+      })
       .child(
         h_flex()
           .h(31)
@@ -1074,13 +1190,8 @@ export default class FoldersSidebar extends View {
               cx.notify();
             }
           })
-          .on_mouse_up("left", (_e, cx) => {
-            this.pressed = null;
-            this.over = null;
-            this.overFolder = null;
-            cx.notify();
-          })
           .children(rows),
-      );
+      )
+      .when(this.dragging, (el) => el.child(this.renderDragGhost(t, sp)));
   }
 }
